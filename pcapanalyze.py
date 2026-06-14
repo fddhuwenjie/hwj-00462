@@ -344,19 +344,22 @@ def compute_session_id(pp):
     ip = pp.ipv4
     if ip.protocol == IPPROTO_TCP and pp.tcp:
         t = pp.tcp
-        key = tuple(sorted([
-            (ip.src_ip, t.src_port, ip.dst_ip, t.dst_port, 'TCP'),
-            (ip.dst_ip, t.dst_port, ip.src_ip, t.src_port, 'TCP')]))
-        return f"TCP_{key[0][0]}:{key[0][1]}-{key[0][2]}:{key[0][3]}"
+        endpoints = sorted([
+            (ip.src_ip, t.src_port),
+            (ip.dst_ip, t.dst_port)])
+        return f"TCP_{endpoints[0][0]}:{endpoints[0][1]}-{endpoints[1][0]}:{endpoints[1][1]}"
     elif ip.protocol == IPPROTO_UDP and pp.udp:
         u = pp.udp
-        key = tuple(sorted([
-            (ip.src_ip, u.src_port, ip.dst_ip, u.dst_port, 'UDP'),
-            (ip.dst_ip, u.dst_port, ip.src_ip, u.src_port, 'UDP')]))
-        return f"UDP_{key[0][0]}:{key[0][1]}-{key[0][2]}:{key[0][3]}"
+        endpoints = sorted([
+            (ip.src_ip, u.src_port),
+            (ip.dst_ip, u.dst_port)])
+        return f"UDP_{endpoints[0][0]}:{endpoints[0][1]}-{endpoints[1][0]}:{endpoints[1][1]}"
     elif ip.protocol == IPPROTO_ICMP:
-        return f"ICMP_{ip.src_ip}-{ip.dst_ip}"
-    return f"OTHER_{ip.src_ip}-{ip.dst_ip}-proto{ip.protocol}"
+        endpoints = sorted([ip.src_ip, ip.dst_ip])
+        return f"ICMP_{endpoints[0]}-{endpoints[1]}"
+    else:
+        endpoints = sorted([ip.src_ip, ip.dst_ip])
+        return f"OTHER_{endpoints[0]}-{endpoints[1]}-proto{ip.protocol}"
 
 
 def reassemble_ip_fragments(packets):
@@ -419,25 +422,31 @@ def build_sessions(packets):
         if not sid:
             continue
         if sid not in sessions:
-            first = pp
             proto = 'TCP' if pp.tcp else ('UDP' if pp.udp else 'ICMP')
             if proto == 'TCP' and pp.tcp and pp.ipv4:
+                endpoints = sorted([
+                    (pp.ipv4.src_ip, pp.tcp.src_port),
+                    (pp.ipv4.dst_ip, pp.tcp.dst_port)])
                 s = TCPSession(
                     session_id=sid,
-                    src_ip=pp.ipv4.src_ip, src_port=pp.tcp.src_port,
-                    dst_ip=pp.ipv4.dst_ip, dst_port=pp.tcp.dst_port,
+                    src_ip=endpoints[0][0], src_port=endpoints[0][1],
+                    dst_ip=endpoints[1][0], dst_port=endpoints[1][1],
                     protocol=proto)
             elif proto == 'UDP' and pp.udp and pp.ipv4:
+                endpoints = sorted([
+                    (pp.ipv4.src_ip, pp.udp.src_port),
+                    (pp.ipv4.dst_ip, pp.udp.dst_port)])
                 s = TCPSession(
                     session_id=sid,
-                    src_ip=pp.ipv4.src_ip, src_port=pp.udp.src_port,
-                    dst_ip=pp.ipv4.dst_ip, dst_port=pp.udp.dst_port,
+                    src_ip=endpoints[0][0], src_port=endpoints[0][1],
+                    dst_ip=endpoints[1][0], dst_port=endpoints[1][1],
                     protocol=proto)
             elif proto == 'ICMP' and pp.ipv4:
+                endpoints = sorted([pp.ipv4.src_ip, pp.ipv4.dst_ip])
                 s = TCPSession(
                     session_id=sid,
-                    src_ip=pp.ipv4.src_ip, src_port=0,
-                    dst_ip=pp.ipv4.dst_ip, dst_port=0,
+                    src_ip=endpoints[0], src_port=0,
+                    dst_ip=endpoints[1], dst_port=0,
                     protocol=proto)
             else:
                 continue
@@ -460,6 +469,13 @@ def build_sessions(packets):
                         s.client_payload += pp.udp.payload
                     else:
                         s.server_payload += pp.udp.payload
+        elif s.protocol == 'ICMP':
+            for pp in s.packets:
+                if pp.icmp and pp.icmp.payload and pp.ipv4:
+                    if pp.ipv4.src_ip == s.src_ip:
+                        s.client_payload += pp.icmp.payload
+                    else:
+                        s.server_payload += pp.icmp.payload
 
     return sessions
 
