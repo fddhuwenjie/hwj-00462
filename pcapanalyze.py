@@ -7,6 +7,8 @@ import io
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Optional, List, Dict, Tuple
+import math
+import statistics
 
 PCAP_MAGIC_LE = 0xA1B2C3D4
 PCAP_MAGIC_BE = 0xD4C3B2A1
@@ -121,14 +123,18 @@ class ParsedPacket:
     def get_size(self):
         return len(self.raw_data)
 
-    def summary(self):
+    def summary(self, domain_map: Optional[Dict[str, set]] = None):
+        if domain_map is None:
+            domain_map = {}
         parts = [f"#{self.index:04d}"]
         ts = self.timestamp
         parts.append(f"ts={ts:.6f}")
         if self.ethernet:
             parts.append(f"{self.ethernet.src_mac}->{self.ethernet.dst_mac}")
         if self.ipv4:
-            parts.append(f"{self.ipv4.src_ip}->{self.ipv4.dst_ip}")
+            src = ip_with_domain(self.ipv4.src_ip, domain_map)
+            dst = ip_with_domain(self.ipv4.dst_ip, domain_map)
+            parts.append(f"{src}->{dst}")
             proto_names = {1: 'ICMP', 6: 'TCP', 17: 'UDP'}
             pn = proto_names.get(self.ipv4.protocol, str(self.ipv4.protocol))
             parts.append(f"proto={pn}")
@@ -145,6 +151,295 @@ class ParsedPacket:
             elif self.icmp:
                 parts.append(f"type={self.icmp.icmp_type} code={self.icmp.code}")
         return ' '.join(parts)
+
+
+@dataclass
+class HTTPRequest:
+    method: str
+    url: str
+    version: str
+    headers: Dict[str, str] = field(default_factory=dict)
+    body: bytes = b''
+
+    @property
+    def content_type(self):
+        return self.headers.get('Content-Type', '')
+
+    @property
+    def content_length(self):
+        cl = self.headers.get('Content-Length', '')
+        try:
+            return int(cl) if cl else 0
+        except ValueError:
+            return 0
+
+
+@dataclass
+class HTTPResponse:
+    version: str
+    status_code: int
+    reason: str
+    headers: Dict[str, str] = field(default_factory=dict)
+    body: bytes = b''
+
+    @property
+    def content_type(self):
+        return self.headers.get('Content-Type', '')
+
+    @property
+    def content_length(self):
+        cl = self.headers.get('Content-Length', '')
+        try:
+            return int(cl) if cl else 0
+        except ValueError:
+            return 0
+
+
+@dataclass
+class HTTPExchange:
+    request: Optional[HTTPRequest] = None
+    response: Optional[HTTPResponse] = None
+    timestamp: float = 0.0
+
+
+HTTP_PORTS = {80, 8080}
+
+
+def parse_http_headers(data: bytes) -> Tuple[Dict[str, str], bytes]:
+    try:
+        header_end = data.find(b'\r\n\r\n')
+        if header_end == -1:
+            return {}, data
+        header_bytes = data[:header_end]
+        rest = data[header_end + 4:]
+        headers = {}
+        for line in header_bytes.decode('iso-8859-1').split('\r\n')[1:]:
+            if ':' in line:
+                k, v = line.split(':', 1)
+                headers[k.strip()] = v.strip()
+        return headers, rest
+    except Exception:
+        return {}, data
+
+
+def parse_http_request(data: bytes) -> Optional[HTTPRequest]:
+    try:
+        first_end = data.find(b'\r\n')
+        if first_end == -1:
+            return None
+        first_line = data[:first_end].decode('iso-8859-1')
+        parts = first_line.split(' ', 2)
+        if len(parts) < 3 or not parts[0].isupper() or not parts[2].startswith('HTTP/'):
+            return None
+        method, url, version = parts[0], parts[1], parts[2]
+        headers, body = parse_http_headers(data)
+        cl = 0
+        cl_str = headers.get('Content-Length', '')
+        try:
+            cl = int(cl_str) if cl_str else 0
+        except ValueError:
+            cl = 0
+        body = body[:cl] if cl > 0 else body
+        return HTTPRequest(method=method, url=url, version=version, headers=headers, body=body)
+    except Exception:
+        return None
+
+
+def parse_http_response(data: bytes) -> Optional[HTTPResponse]:
+    try:
+        first_end = data.find(b'\r\n')
+        if first_end == -1:
+            return None
+        first_line = data[:first_end].decode('iso-8859-1')
+        parts = first_line.split(' ', 2)
+        if len(parts) < 2 or not parts[0].startswith('HTTP/'):
+            return None
+        version = parts[0]
+        try:
+            status_code = int(parts[1])
+        except ValueError:
+            return None
+        reason = parts[2] if len(parts) > 2 else ''
+        headers, body = parse_http_headers(data)
+        cl = 0
+        cl_str = headers.get('Content-Length', '')
+        try:
+            cl = int(cl_str) if cl_str else 0
+        except ValueError:
+            cl = 0
+        body = body[:cl] if cl > 0 else body
+        return HTTPResponse(version=version, status_code=status_code, reason=reason, headers=headers, body=body)
+    except Exception:
+        return None
+
+
+def parse_http_stream(client_data: bytes, server_data: bytes) -> List[HTTPExchange]:
+    exchanges: List[HTTPExchange] = []
+    req_buf = client_data
+    resp_buf = server_data
+    while True:
+        req = parse_http_request(req_buf)
+        if not req:
+            break
+        exchange = HTTPExchange(request=req)
+        header_end = req_buf.find(b'\r\n\r\n')
+        if header_end == -1:
+            break
+        consumed = header_end + 4
+        if req.content_length > 0:
+            consumed += req.content_length
+        req_buf = req_buf[consumed:]
+        resp = parse_http_response(resp_buf)
+        if resp:
+            exchange.response = resp
+            r_header_end = resp_buf.find(b'\r\n\r\n')
+            if r_header_end != -1:
+                r_consumed = r_header_end + 4
+                if resp.content_length > 0:
+                    r_consumed += resp.content_length
+                resp_buf = resp_buf[r_consumed:]
+        exchanges.append(exchange)
+        if not req_buf:
+            break
+    return exchanges
+
+
+DNS_QTYPE_NAMES = {1: 'A', 2: 'NS', 5: 'CNAME', 15: 'MX', 28: 'AAAA', 6: 'SOA', 12: 'PTR', 16: 'TXT', 33: 'SRV'}
+DNS_QCLASS_IN = 1
+
+
+@dataclass
+class DNSQuestion:
+    name: str
+    qtype: int
+    qclass: int
+
+    @property
+    def qtype_name(self):
+        return DNS_QTYPE_NAMES.get(self.qtype, str(self.qtype))
+
+
+@dataclass
+class DNSAnswer:
+    name: str
+    rtype: int
+    rclass: int
+    ttl: int
+    rdlength: int
+    rdata: bytes
+    ip: str = ''
+
+    @property
+    def rtype_name(self):
+        return DNS_QTYPE_NAMES.get(self.rtype, str(self.rtype))
+
+
+@dataclass
+class DNSPacket:
+    id: int
+    is_response: bool
+    questions: List[DNSQuestion] = field(default_factory=list)
+    answers: List[DNSAnswer] = field(default_factory=list)
+
+
+def _dns_read_name(data: bytes, offset: int) -> Tuple[str, int]:
+    labels = []
+    jumped = False
+    orig_offset = offset
+    max_offset = len(data)
+    while offset < max_offset:
+        length = data[offset]
+        if length == 0:
+            offset += 1
+            break
+        if (length & 0xC0) == 0xC0:
+            if offset + 1 >= max_offset:
+                break
+            ptr = ((length & 0x3F) << 8) | data[offset + 1]
+            if not jumped:
+                orig_offset = offset + 2
+                jumped = True
+            offset = ptr
+            continue
+        offset += 1
+        if offset + length > max_offset:
+            break
+        labels.append(data[offset:offset + length].decode('iso-8859-1'))
+        offset += length
+    return '.'.join(labels), (orig_offset if jumped else offset)
+
+
+def parse_dns(data: bytes) -> Optional[DNSPacket]:
+    try:
+        if len(data) < 12:
+            return None
+        tid = struct.unpack_from('!H', data, 0)[0]
+        flags = struct.unpack_from('!H', data, 2)[0]
+        qdcount = struct.unpack_from('!H', data, 4)[0]
+        ancount = struct.unpack_from('!H', data, 6)[0]
+        is_response = bool(flags & 0x8000)
+        offset = 12
+        questions = []
+        for _ in range(qdcount):
+            if offset >= len(data):
+                break
+            name, offset = _dns_read_name(data, offset)
+            if offset + 4 > len(data):
+                break
+            qtype = struct.unpack_from('!H', data, offset)[0]
+            qclass = struct.unpack_from('!H', data, offset + 2)[0]
+            offset += 4
+            questions.append(DNSQuestion(name=name, qtype=qtype, qclass=qclass))
+        answers = []
+        for _ in range(ancount):
+            if offset >= len(data):
+                break
+            name, offset = _dns_read_name(data, offset)
+            if offset + 10 > len(data):
+                break
+            rtype = struct.unpack_from('!H', data, offset)[0]
+            rclass = struct.unpack_from('!H', data, offset + 2)[0]
+            ttl = struct.unpack_from('!I', data, offset + 4)[0]
+            rdlength = struct.unpack_from('!H', data, offset + 8)[0]
+            offset += 10
+            if offset + rdlength > len(data):
+                break
+            rdata = data[offset:offset + rdlength]
+            offset += rdlength
+            ip_str = ''
+            if rtype == 1 and rdlength == 4:
+                ip_str = '.'.join(str(b) for b in rdata)
+            elif rtype == 28 and rdlength == 16:
+                ip_str = ':'.join(f'{rdata[i]:02x}{rdata[i+1]:02x}' for i in range(0, 16, 2))
+            elif rtype == 5:
+                cname, _ = _dns_read_name(data, offset - rdlength)
+                ip_str = cname
+            answers.append(DNSAnswer(name=name, rtype=rtype, rclass=rclass, ttl=ttl, rdlength=rdlength, rdata=rdata, ip=ip_str))
+        return DNSPacket(id=tid, is_response=is_response, questions=questions, answers=answers)
+    except Exception:
+        return None
+
+
+def build_ip_domain_map(packets) -> Dict[str, set]:
+    ip_map: Dict[str, set] = defaultdict(set)
+    for pp in packets:
+        if pp.udp and (pp.udp.src_port == 53 or pp.udp.dst_port == 53):
+            dns = parse_dns(pp.udp.payload)
+            if dns and dns.is_response:
+                for ans in dns.answers:
+                    if ans.ip and ans.rtype in (1, 28):
+                        ip_map[ans.ip].add(ans.name)
+                        for q in dns.questions:
+                            ip_map[ans.ip].add(q.name)
+    return ip_map
+
+
+def ip_with_domain(ip: str, domain_map: Dict[str, set]) -> str:
+    domains = domain_map.get(ip)
+    if domains:
+        dom = next(iter(domains))
+        return f"{ip}[{dom}]"
+    return ip
 
 
 def mac_to_str(data):
@@ -525,6 +820,7 @@ def cmd_info(packets):
         print("  No packets found.")
         return
 
+    domain_map = build_ip_domain_map(packets)
     total_bytes = sum(p.get_size() for p in packets)
     first_ts = packets[0].timestamp
     last_ts = packets[-1].timestamp
@@ -540,7 +836,7 @@ def cmd_info(packets):
     print("  PACKET LIST (first 50 shown)")
     print(f"{'─' * 72}")
     for pp in packets[:50]:
-        print(f"  {pp.summary()}")
+        print(f"  {pp.summary(domain_map)}")
     if len(packets) > 50:
         print(f"  ... and {len(packets) - 50} more packets")
 
@@ -550,7 +846,9 @@ def cmd_info(packets):
     frags = reassemble_ip_fragments(packets)
     if frags:
         for key, data in frags.items():
-            print(f"  {key[0]} -> {key[1]} ID={key[2]}: reassembled {len(data)} bytes")
+            src = ip_with_domain(key[0], domain_map)
+            dst = ip_with_domain(key[1], domain_map)
+            print(f"  {src} -> {dst} ID={key[2]}: reassembled {len(data)} bytes")
     else:
         print("  No IP fragments detected")
 
@@ -564,6 +862,13 @@ def cmd_info(packets):
     print(f"  Invalid : {invalid_count}")
     print(f"  No IPv4 : {no_ip}")
 
+    if domain_map:
+        print(f"\n{'─' * 72}")
+        print("  IP -> DOMAIN MAPPING (from DNS)")
+        print(f"{'─' * 72}")
+        for ip, domains in sorted(domain_map.items()):
+            print(f"  {ip:<18} -> {', '.join(sorted(domains))}")
+
 
 def cmd_stats(packets):
     print("=" * 72)
@@ -574,6 +879,7 @@ def cmd_stats(packets):
         print("  No packets.")
         return
 
+    domain_map = build_ip_domain_map(packets)
     total_bytes = sum(p.get_size() for p in packets)
     first_ts = packets[0].timestamp
     last_ts = packets[-1].timestamp
@@ -601,6 +907,45 @@ def cmd_stats(packets):
     print(ascii_pie_chart(proto_counts))
     print("\n  By byte volume:")
     print(ascii_pie_chart(proto_bytes))
+
+    print(f"\n{'─' * 72}")
+    print("  HTTP REQUEST METHOD DISTRIBUTION")
+    print(f"{'─' * 72}")
+    http_method_counts = defaultdict(int)
+    sessions = build_sessions(packets)
+    for sid, sess in sessions.items():
+        if sess.protocol != 'TCP':
+            continue
+        if sess.src_port not in HTTP_PORTS and sess.dst_port not in HTTP_PORTS:
+            continue
+        cdata = sess.client_payload
+        sdata = sess.server_payload
+        while True:
+            req = parse_http_request(cdata)
+            if not req:
+                break
+            http_method_counts[req.method] += 1
+            hdr_end = cdata.find(b'\r\n\r\n')
+            if hdr_end == -1:
+                break
+            consumed = hdr_end + 4
+            if req.content_length > 0:
+                consumed += req.content_length
+            cdata = cdata[consumed:]
+            resp = parse_http_response(sdata)
+            if resp:
+                rhdr_end = sdata.find(b'\r\n\r\n')
+                if rhdr_end != -1:
+                    rconsumed = rhdr_end + 4
+                    if resp.content_length > 0:
+                        rconsumed += resp.content_length
+                    sdata = sdata[rconsumed:]
+            if not cdata:
+                break
+    if http_method_counts:
+        print(ascii_pie_chart(dict(http_method_counts)))
+    else:
+        print("  (no HTTP requests detected)")
 
     print(f"\n{'─' * 72}")
     print("  BANDWIDTH (bytes/second trend)")
@@ -631,7 +976,9 @@ def cmd_stats(packets):
             pair_pkts[pair] += 1
     sorted_pairs = sorted(pair_bytes.items(), key=lambda x: x[1], reverse=True)[:10]
     for rank, (pair, bts) in enumerate(sorted_pairs, 1):
-        print(f"  {rank:2d}. {pair[0]:<18} <-> {pair[1]:<18}  {fmt_bytes(bts):>10}  ({pair_pkts[pair]} pkts)")
+        src = ip_with_domain(pair[0], domain_map)
+        dst = ip_with_domain(pair[1], domain_map)
+        print(f"  {rank:2d}. {src:<28} <-> {dst:<28}  {fmt_bytes(bts):>10}  ({pair_pkts[pair]} pkts)")
 
     print(f"\n{'─' * 72}")
     print("  PORT DISTRIBUTION (TOP 20)")
@@ -651,18 +998,21 @@ def cmd_stats(packets):
     print(f"\n{'─' * 72}")
     print("  TCP SESSIONS SUMMARY")
     print(f"{'─' * 72}")
-    sessions = build_sessions(packets)
     tcp_sessions = {k: v for k, v in sessions.items() if v.protocol == 'TCP'}
     for sid, sess in sorted(tcp_sessions.items(), key=lambda x: x[1].total_bytes, reverse=True):
         dur = sess.duration
         bw = fmt_bytes(sess.total_bytes / dur) + '/s' if dur > 0 else 'N/A'
+        src = ip_with_domain(sess.src_ip, domain_map)
+        dst = ip_with_domain(sess.dst_ip, domain_map)
         print(f"  {sid}")
+        print(f"    {src}:{sess.src_port} -> {dst}:{sess.dst_port}")
         print(f"    Packets: {sess.packet_count}  Bytes: {fmt_bytes(sess.total_bytes)}  "
               f"Duration: {fmt_duration(dur)}  BW: {bw}")
 
 
 def cmd_follow(packets, session_id):
     sessions = build_sessions(packets)
+    domain_map = build_ip_domain_map(packets)
     if session_id not in sessions:
         print(f"Session '{session_id}' not found.")
         print("Available sessions:")
@@ -671,37 +1021,85 @@ def cmd_follow(packets, session_id):
         return
 
     sess = sessions[session_id]
+    is_http = (sess.protocol == 'TCP' and
+               (sess.src_port in HTTP_PORTS or sess.dst_port in HTTP_PORTS))
+
     print("=" * 72)
     print(f"  FOLLOW SESSION: {session_id}")
     print("=" * 72)
     print(f"\n  Protocol   : {sess.protocol}")
-    print(f"  Src        : {sess.src_ip}:{sess.src_port}")
-    print(f"  Dst        : {sess.dst_ip}:{sess.dst_port}")
+    if is_http:
+        print(f"  App Layer  : HTTP")
+    src = ip_with_domain(sess.src_ip, domain_map)
+    dst = ip_with_domain(sess.dst_ip, domain_map)
+    print(f"  Src        : {src}:{sess.src_port}")
+    print(f"  Dst        : {dst}:{sess.dst_port}")
     print(f"  Packets    : {sess.packet_count}")
     print(f"  Bytes      : {fmt_bytes(sess.total_bytes)}")
     print(f"  Duration   : {fmt_duration(sess.duration)}")
 
-    print(f"\n{'─' * 72}")
-    print("  CLIENT -> SERVER PAYLOAD")
-    print(f"{'─' * 72}")
-    if sess.client_payload:
-        _print_payload(sess.client_payload)
-    else:
-        print("  (no client payload)")
+    if is_http:
+        exchanges = parse_http_stream(sess.client_payload, sess.server_payload)
+        if exchanges:
+            print(f"\n{'─' * 72}")
+            print("  HTTP REQUEST-RESPONSE PAIRS")
+            print(f"{'─' * 72}")
+            for idx, ex in enumerate(exchanges, 1):
+                print(f"\n  ┌── Exchange #{idx}")
+                if ex.request:
+                    print(f"  │ Request: {ex.request.method} {ex.request.url} {ex.request.version}")
+                    for k, v in ex.request.headers.items():
+                        print(f"  │   {k}: {v}")
+                    print(f"  │   Content-Type: {ex.request.content_type or '(not specified)'}")
+                    print(f"  │   Content-Length: {ex.request.content_length}")
+                    if ex.request.body:
+                        try:
+                            body_text = ex.request.body.decode('utf-8', errors='replace')
+                        except Exception:
+                            body_text = repr(ex.request.body)
+                        if len(body_text) > 200:
+                            body_text = body_text[:200] + '...'
+                        print(f"  │   Body: {body_text}")
+                if ex.response:
+                    print(f"  │ Response: {ex.response.version} {ex.response.status_code} {ex.response.reason}")
+                    for k, v in ex.response.headers.items():
+                        print(f"  │   {k}: {v}")
+                    print(f"  │   Content-Type: {ex.response.content_type or '(not specified)'}")
+                    print(f"  │   Content-Length: {ex.response.content_length}")
+                    if ex.response.body:
+                        try:
+                            body_text = ex.response.body.decode('utf-8', errors='replace')
+                        except Exception:
+                            body_text = repr(ex.response.body)
+                        if len(body_text) > 200:
+                            body_text = body_text[:200] + '...'
+                        print(f"  │   Body: {body_text}")
+                print(f"  └{'─' * 60}")
+        else:
+            print(f"\n  (could not parse HTTP exchanges, falling back to raw payload)")
 
-    print(f"\n{'─' * 72}")
-    print("  SERVER -> CLIENT PAYLOAD")
-    print(f"{'─' * 72}")
-    if sess.server_payload:
-        _print_payload(sess.server_payload)
-    else:
-        print("  (no server payload)")
+    if not is_http or not exchanges:
+        print(f"\n{'─' * 72}")
+        print("  CLIENT -> SERVER PAYLOAD")
+        print(f"{'─' * 72}")
+        if sess.client_payload:
+            _print_payload(sess.client_payload)
+        else:
+            print("  (no client payload)")
+
+        print(f"\n{'─' * 72}")
+        print("  SERVER -> CLIENT PAYLOAD")
+        print(f"{'─' * 72}")
+        if sess.server_payload:
+            _print_payload(sess.server_payload)
+        else:
+            print("  (no server payload)")
 
     print(f"\n{'─' * 72}")
     print("  PACKET TIMELINE")
     print(f"{'─' * 72}")
     for pp in sess.packets:
-        print(f"  {pp.summary()}")
+        print(f"  {pp.summary(domain_map)}")
 
 
 def _print_payload(data, width=16):
@@ -770,11 +1168,12 @@ def cmd_filter(packets, args):
     if tcp_flags: print(f"    TCP flags      : {tcp_flags}")
     print(f"\n  Matched: {len(filtered)} / {len(packets)} packets")
 
+    domain_map = build_ip_domain_map(packets)
     print(f"\n{'─' * 72}")
     print("  MATCHED PACKETS")
     print(f"{'─' * 72}")
     for pp in filtered:
-        print(f"  {pp.summary()}")
+        print(f"  {pp.summary(domain_map)}")
 
     if export_pcap:
         _export_pcap(filtered, export_pcap)
@@ -844,19 +1243,211 @@ def _export_csv(packets, filepath):
 
 def cmd_sessions(packets):
     sessions = build_sessions(packets)
+    domain_map = build_ip_domain_map(packets)
     print("=" * 72)
     print("  TCP/UDP SESSIONS")
     print("=" * 72)
     for sid, sess in sorted(sessions.items(), key=lambda x: x[1].start_time):
         dur = sess.duration
         bw = fmt_bytes(sess.total_bytes / dur) + '/s' if dur > 0 else 'N/A'
+        src = ip_with_domain(sess.src_ip, domain_map)
+        dst = ip_with_domain(sess.dst_ip, domain_map)
         print(f"\n  Session: {sid}")
         print(f"    Protocol : {sess.protocol}")
-        print(f"    Direction: {sess.src_ip}:{sess.src_port} -> {sess.dst_ip}:{sess.dst_port}")
+        print(f"    Direction: {src}:{sess.src_port} -> {dst}:{sess.dst_port}")
         print(f"    Packets  : {sess.packet_count}")
         print(f"    Bytes    : {fmt_bytes(sess.total_bytes)}")
         print(f"    Duration : {fmt_duration(dur)}")
         print(f"    Bandwidth: {bw}")
+
+
+GRANULARITY_MAP = {
+    '1s': 1, '1sec': 1, '1secs': 1,
+    '5s': 5, '5sec': 5, '5secs': 5,
+    '10s': 10, '10sec': 10, '10secs': 10,
+    '30s': 30, '30sec': 30, '30secs': 30,
+    '1min': 60, '1m': 60, '1mins': 60,
+}
+
+
+def cmd_timeslice(packets, args):
+    granularity_str = _get_arg(args, '--granularity') or _get_arg(args, '-g') or '10s'
+    top_n_str = _get_arg(args, '--top')
+    show_anomaly = '--anomaly' in args or '-a' in args
+
+    granularity = GRANULARITY_MAP.get(granularity_str.lower())
+    if granularity is None:
+        print(f"Error: Unsupported granularity '{granularity_str}'. Use: 1s, 5s, 10s, 30s, 1min")
+        return
+
+    top_n = int(top_n_str) if top_n_str else None
+
+    print("=" * 72)
+    print(f"  TIME WINDOW SLICE ANALYSIS (granularity={granularity_str}, {granularity}s per slice)")
+    print("=" * 72)
+
+    if not packets:
+        print("  No packets.")
+        return
+
+    sessions = build_sessions(packets)
+    first_ts = packets[0].timestamp
+    last_ts = packets[-1].timestamp
+
+    slice_stats: Dict[int, Dict] = defaultdict(lambda: {
+        'packets': 0, 'bytes': 0,
+        'new_connections': set(),
+        'active_sessions': set(),
+    })
+
+    for pp in packets:
+        rel_ts = pp.timestamp - first_ts
+        slice_idx = int(rel_ts / granularity)
+        slice_stats[slice_idx]['packets'] += 1
+        slice_stats[slice_idx]['bytes'] += pp.get_size()
+        if pp.session_id:
+            slice_stats[slice_idx]['active_sessions'].add(pp.session_id)
+
+    syn_sessions = set()
+    for sid, sess in sorted(sessions.items(), key=lambda x: x[1].start_time):
+        rel_start = sess.start_time - first_ts
+        slice_idx = int(rel_start / granularity)
+        if sess.protocol == 'TCP':
+            has_syn = False
+            for pp in sess.packets:
+                if pp.tcp and (pp.tcp.flags & TCP_SYN) and not (pp.tcp.flags & TCP_ACK):
+                    has_syn = True
+                    break
+            if has_syn:
+                slice_stats[slice_idx]['new_connections'].add(sid)
+        else:
+            slice_stats[slice_idx]['new_connections'].add(sid)
+
+    sorted_indices = sorted(slice_stats.keys())
+    all_bytes = [slice_stats[i]['bytes'] for i in sorted_indices]
+    anomaly_threshold = None
+    if show_anomaly and len(all_bytes) >= 3:
+        try:
+            mean_val = statistics.mean(all_bytes)
+            std_val = statistics.stdev(all_bytes)
+            anomaly_threshold = mean_val + 3 * std_val
+            print(f"\n  Anomaly detection: mean={fmt_bytes(mean_val)}, std={fmt_bytes(std_val)}")
+            print(f"  Threshold (mean + 3*std): {fmt_bytes(anomaly_threshold)}")
+        except statistics.StatisticsError:
+            pass
+
+    results = []
+    for idx in sorted_indices:
+        st = slice_stats[idx]
+        slice_start = first_ts + idx * granularity
+        results.append((idx, slice_start, st['packets'], st['bytes'],
+                        len(st['new_connections']), len(st['active_sessions'])))
+
+    if top_n:
+        results.sort(key=lambda x: x[3], reverse=True)
+        results = results[:top_n]
+        results.sort(key=lambda x: x[0])
+
+    print(f"\n  {'Slice':>5}  {'Start Time':<22}  {'Packets':>8}  {'Bytes':>12}  {'New Conn':>9}  {'Active':>7}")
+    print(f"  {'─' * 5}  {'─' * 22}  {'─' * 8}  {'─' * 12}  {'─' * 9}  {'─' * 7}")
+    for idx, start_ts, pkts, bts, new_conn, active in results:
+        marker = ''
+        if anomaly_threshold is not None and bts > anomaly_threshold:
+            marker = '  *** ANOMALY ***'
+        rel_str = f"+{idx * granularity}s"
+        ts_str = f"{start_ts:.3f} ({rel_str})"
+        print(f"  {idx:>5}  {ts_str:<22}  {pkts:>8}  {fmt_bytes(bts):>12}  {new_conn:>9}  {active:>7}{marker}")
+
+    total_slices = len(sorted_indices)
+    total_pkts = sum(r[2] for r in results)
+    total_bts = sum(r[3] for r in results)
+    print(f"\n  Total slices shown: {len(results)} / {total_slices}")
+    print(f"  Total packets in shown slices: {total_pkts}")
+    print(f"  Total bytes in shown slices: {fmt_bytes(total_bts)}")
+
+
+def cmd_dns(packets):
+    print("=" * 72)
+    print("  DNS QUERIES & RESPONSES")
+    print("=" * 72)
+
+    dns_packets = []
+    for pp in packets:
+        if pp.udp and (pp.udp.src_port == 53 or pp.udp.dst_port == 53):
+            dns = parse_dns(pp.udp.payload)
+            if dns:
+                dns_packets.append((pp, dns))
+
+    if not dns_packets:
+        print("  No DNS packets found.")
+        return
+
+    domain_map = build_ip_domain_map(packets)
+    query_responses: Dict[int, Dict] = {}
+
+    for pp, dns in dns_packets:
+        tid = dns.id
+        if not dns.is_response:
+            if tid not in query_responses:
+                query_responses[tid] = {}
+            query_responses[tid]['query'] = (pp, dns)
+        else:
+            if tid not in query_responses:
+                query_responses[tid] = {}
+            query_responses[tid]['response'] = (pp, dns)
+
+    print(f"\n  Total DNS packets: {len(dns_packets)}")
+    print(f"  Query/response pairs: {len(query_responses)}")
+    if domain_map:
+        print(f"  Unique IPs resolved: {len(domain_map)}")
+
+    print(f"\n{'─' * 72}")
+    print("  DNS TRANSACTIONS")
+    print(f"{'─' * 72}")
+
+    sorted_tids = sorted(query_responses.keys(),
+                         key=lambda t: query_responses[t].get('query', (None, None))[0].timestamp
+                         if query_responses[t].get('query') else
+                         query_responses[t].get('response', (None, None))[0].timestamp)
+
+    for tid in sorted_tids:
+        entry = query_responses[tid]
+        q = entry.get('query')
+        r = entry.get('response')
+
+        print(f"\n  Transaction ID: 0x{tid:04x}")
+
+        if q:
+            pp_q, dns_q = q
+            src = ip_with_domain(pp_q.ipv4.src_ip, domain_map) if pp_q.ipv4 else '?'
+            dst = ip_with_domain(pp_q.ipv4.dst_ip, domain_map) if pp_q.ipv4 else '?'
+            print(f"    Query  [{pp_q.timestamp:.6f}] {src}:{pp_q.udp.src_port} -> {dst}:{pp_q.udp.dst_port}")
+            for qi, q_item in enumerate(dns_q.questions):
+                print(f"      Q[{qi}]: {q_item.name}  type={q_item.qtype_name}")
+
+        if r:
+            pp_r, dns_r = r
+            src = ip_with_domain(pp_r.ipv4.src_ip, domain_map) if pp_r.ipv4 else '?'
+            dst = ip_with_domain(pp_r.ipv4.dst_ip, domain_map) if pp_r.ipv4 else '?'
+            print(f"    Response [{pp_r.timestamp:.6f}] {src}:{pp_r.udp.src_port} -> {dst}:{pp_r.udp.dst_port}")
+            if not dns_r.answers:
+                print(f"      (no answers)")
+            for ai, ans in enumerate(dns_r.answers):
+                extra = ''
+                if ans.rtype == 1 and ans.ip:
+                    extra = f" -> {ans.ip}"
+                elif ans.rtype == 28 and ans.ip:
+                    extra = f" -> {ans.ip}"
+                elif ans.rtype == 5 and ans.ip:
+                    extra = f" -> {ans.ip}"
+                print(f"      A[{ai}]: {ans.name}  type={ans.rtype_name}  ttl={ans.ttl}{extra}")
+
+    if domain_map:
+        print(f"\n{'─' * 72}")
+        print("  IP -> DOMAIN MAPPING")
+        print(f"{'─' * 72}")
+        for ip, domains in sorted(domain_map.items()):
+            print(f"  {ip:<18} -> {', '.join(sorted(domains))}")
 
 
 def print_usage():
@@ -864,10 +1455,10 @@ def print_usage():
 PCAP Analyzer - Pure Python PCAP Parser & Analyzer
 Usage:
   python pcapanalyze.py info <file.pcap>
-      Show packet list, checksum validation, fragment reassembly
+      Show packet list, checksum validation, fragment reassembly, IP-domain map
 
   python pcapanalyze.py stats <file.pcap>
-      Statistics: protocol distribution, bandwidth, TOP10, ports
+      Statistics: protocol distribution, HTTP methods, bandwidth, TOP10, ports
 
   python pcapanalyze.py filter <file.pcap> [--src-ip IP] [--dst-ip IP]
       [--port PORT] [--proto PROTO] [--min-size N] [--max-size N]
@@ -875,10 +1466,17 @@ Usage:
       Filter packets and optionally export
 
   python pcapanalyze.py follow <file.pcap> <SESSION_ID>
-      Follow a specific session's data stream (ASCII+HEX)
+      Follow a specific session's data stream (HTTP: request-response pairs; else ASCII+HEX)
 
   python pcapanalyze.py sessions <file.pcap>
       List all TCP/UDP sessions
+
+  python pcapanalyze.py timeslice <file.pcap> [--granularity 1s|5s|10s|30s|1min]
+      [--top N] [--anomaly]
+      Time-window slice analysis: packets, bytes, new connections, active sessions
+
+  python pcapanalyze.py dns <file.pcap>
+      List all DNS queries, responses and resolved IP-domain mappings
 """)
 
 
@@ -916,6 +1514,10 @@ def main():
         cmd_follow(packets, sys.argv[3])
     elif command == 'sessions':
         cmd_sessions(packets)
+    elif command == 'timeslice':
+        cmd_timeslice(packets, sys.argv[3:])
+    elif command == 'dns':
+        cmd_dns(packets)
     else:
         print(f"Unknown command: {command}")
         print_usage()
